@@ -955,6 +955,7 @@ def main():
     scoring_df = sample_df
     training_df = sample_df
     training_note = "Training on bundled sample data (synthetic labels)."
+    labels_are_real = False
 
     if uploaded:
         try:
@@ -971,6 +972,7 @@ def main():
             if use_uploaded:
                 training_df = scoring_df
                 training_note = "Training on uploaded data with provided labels."
+                labels_are_real = True
         else:
             training_note = (
                 "No `label_sold_next_year` column detected — "
@@ -1015,6 +1017,12 @@ def main():
         render_dashboard_metrics(
             auc, prec_at_10, len(scored_df), n_hot, interest_rate, rate_change, rates
         )
+        if not labels_are_real:
+            st.info(
+                "Demo mode: the sample labels are synthetic, so AUC and Precision@10% only show "
+                "the pipeline runs end to end. They are not real-world accuracy. Upload a CSV with "
+                "a `label_sold_next_year` column of actual outcomes to measure the model."
+            )
         st.markdown("<br>", unsafe_allow_html=True)
         col_feat, col_hist = st.columns([1, 1])
         with col_feat:
