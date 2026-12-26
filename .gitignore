@@ -9,3 +9,6 @@ venv/
 dist/
 build/
 .streamlit/secrets.toml
+
+# Real owner data stays local
+kanishk_property.csv

@@ -106,7 +106,6 @@ Upload a CSV with these columns (headers matched case-insensitively):
 ai-likely-seller/
 ├── likely_seller_demo.py   # Streamlit app + ML pipeline
 ├── sample_properties.csv   # 15-property AZ demo dataset
-├── kanishk_property.csv    # Larger real-world dataset (95 properties)
 ├── requirements.txt
 └── README.md
 ```
