@@ -67,7 +67,7 @@ FEATURE_LABELS = {
 }
 
 LABEL_COLUMN = "label_sold_next_year"
-CACHE_VERSION = "owner-age-v2"
+CACHE_VERSION = "demo-800-v3"
 
 INCOMING_COLUMN_MAP = {
     "property_key": "property_id",
@@ -362,9 +362,12 @@ def engineer_features(raw_df: pd.DataFrame, interest_rate: float | None = None) 
         fallback = df["owner_age"].median()
         df["owner_age"] = df["owner_age"].fillna(fallback if not pd.isna(fallback) else 55)
 
-    today = pd.Timestamp.today()
     if "crm_last_touch_date" in df.columns:
-        df["days_since_last_touch"] = (today - df["crm_last_touch_date"]).dt.days.clip(lower=0)
+        # Measure recency from the data's own snapshot (its latest touch), so a saved
+        # export scores the same next month as it does today.
+        as_of = df["crm_last_touch_date"].max()
+        as_of = pd.Timestamp.today() if pd.isna(as_of) else as_of
+        df["days_since_last_touch"] = (as_of - df["crm_last_touch_date"]).dt.days.clip(lower=0)
     else:
         df["days_since_last_touch"] = pd.Series(np.nan, index=df.index)
     if df["days_since_last_touch"].isna().any():
@@ -475,15 +478,24 @@ def fetch_rates(days: int = 180) -> pd.DataFrame | None:
     )
     try:
         df = pd.read_csv(url)
-        df = df.rename(columns={"DATE": "date", "DGS10": "rate"})
+        # FRED has published the date column as both DATE and observation_date
+        df = df.rename(columns={"DATE": "date", "observation_date": "date", "DGS10": "rate"})
         df["date"] = pd.to_datetime(df["date"], errors="coerce")
         df["rate"] = pd.to_numeric(df["rate"], errors="coerce")
-        return df.dropna(subset=["date", "rate"])
+        df = df.dropna(subset=["date", "rate"])
+        return df if not df.empty else None
     except Exception:
-        return pd.DataFrame({"date": [end], "rate": [4.25]})
+        return None  # the caller falls back to 4.25% and says so on the dashboard
+
+
+def rule_of_thumb(X: pd.DataFrame) -> pd.Series:
+    """The broker's heuristic the model has to beat: held 7-14 years, a BOV delivered, older owner."""
+    return (X["years_since_last_sale"].between(7, 14).astype(float)
+            + X["bov_delivered_flag"].astype(float) + 0.01 * X["owner_age"])
 
 
 def train_model(df: pd.DataFrame, interest_rate: float | None = None):
+    """Fit on 75% of the rows; every metric is measured on the 25% held out."""
     features_df = engineer_features(df, interest_rate=interest_rate)
     labeled_df = add_training_labels(features_df)
     X = labeled_df[FEATURE_COLUMNS]
@@ -493,8 +505,9 @@ def train_model(df: pd.DataFrame, interest_rate: float | None = None):
         X_train, X_test, y_train, y_test = X, X, y, y
     else:
         test_size = 0.25 if len(X) > 4 else 0.4
+        stratify = y if y.value_counts().min() >= 2 else None
         X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=test_size, random_state=42
+            X, y, test_size=test_size, random_state=42, stratify=stratify
         )
 
     model = XGBClassifier(
@@ -509,12 +522,14 @@ def train_model(df: pd.DataFrame, interest_rate: float | None = None):
     )
     model.fit(X_train, y_train)
 
-    auc = None
+    metrics = {"auc": None, "baseline_auc": None, "prec_at_10": None, "n_test": len(y_test)}
     if y_test.nunique() > 1:
-        preds = model.predict_proba(X_test)[:, 1]
-        auc = roc_auc_score(y_test, preds)
+        preds = pd.Series(model.predict_proba(X_test)[:, 1], index=y_test.index)
+        metrics["auc"] = roc_auc_score(y_test, preds)
+        metrics["baseline_auc"] = roc_auc_score(y_test, rule_of_thumb(X_test))
+        metrics["prec_at_10"] = precision_at_k(y_test, preds, 0.1)
 
-    return model, auc
+    return model, metrics
 
 
 @st.cache_data
@@ -530,7 +545,6 @@ def load_properties(file_like, cache_bust: str = "") -> pd.DataFrame:
             on_bad_lines="skip", encoding_errors="ignore", encoding=encoding,
         )
 
-    tried_warning = False
     last_exc = None
     try:
         df = None
@@ -541,7 +555,7 @@ def load_properties(file_like, cache_bust: str = "") -> pd.DataFrame:
                 df = _read(file_like, encoding=enc)
                 break
             except Exception as exc:
-                tried_warning = True
+                # Trying the next encoding is routine, not a sign of bad rows
                 last_exc = exc
                 continue
         if df is None:
@@ -567,9 +581,6 @@ def load_properties(file_like, cache_bust: str = "") -> pd.DataFrame:
                     if hasattr(file_like, "seek"):
                         file_like.seek(0)
                     df = _read(file_like, header=header_row, encoding=None)
-
-        if tried_warning:
-            st.warning("CSV had parsing issues on some rows — malformed rows were skipped.")
 
         df = normalize_columns(df)
         if "last_sale_date" in df.columns:
@@ -676,23 +687,27 @@ def render_how_it_works():
 
 
 def render_dashboard_metrics(
-    auc: float | None,
-    prec_at_10: float | None,
+    metrics: dict,
     n_scored: int,
     n_hot: int,
     interest_rate: float,
-    rate_change: float,
+    rate_change: float | None,
     rates_df: pd.DataFrame | None,
 ):
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Validation AUC", f"{auc:.3f}" if auc else "N/A",
-              help="Area under ROC curve on held-out test split.")
-    c2.metric("Precision@10%", f"{prec_at_10:.2%}" if prec_at_10 else "N/A",
-              help="How many of the top-10% scored leads are true positives.")
+    auc, baseline = metrics["auc"], metrics["baseline_auc"]
+    c1.metric("Held-out AUC", f"{auc:.3f}" if auc else "N/A",
+              f"{auc - baseline:+.3f} vs rule of thumb" if auc and baseline else None,
+              help=f"Area under the ROC curve on {metrics['n_test']} properties the model never saw in "
+                   "training. The rule of thumb ranks by held 7-14 years, BOV delivered and owner age.")
+    c2.metric("Precision@10%", f"{metrics['prec_at_10']:.0%}" if metrics["prec_at_10"] is not None else "N/A",
+              help="Share of the top 10% of held-out properties by score that actually sold.")
     c3.metric("Properties scored", f"{n_scored:,}")
     c4.metric("Hot leads", f"{n_hot:,}",
               help="Properties exceeding the hot-lead threshold.")
-    c5.metric("10Y Treasury", f"{interest_rate:.2f}%", f"{rate_change:+.2f} vs ~week",
+    c5.metric("10Y Treasury", f"{interest_rate:.2f}%",
+              f"{rate_change:+.2f} vs ~week" if rate_change is not None else "FRED offline: assumed",
+              delta_color="normal" if rate_change is not None else "off",
               help="Live rate from FRED — lower rates raise buyer demand.")
 
     if rates_df is not None and len(rates_df) > 5:
@@ -815,7 +830,13 @@ def render_lead_table(scored_df: pd.DataFrame, threshold: float, top_n: int):
     }
     trimmed = display_df[show_cols].head(top_n).rename(columns=col_rename)
 
-    st.dataframe(trimmed, use_container_width=True, height=440, hide_index=True)
+    st.dataframe(
+        trimmed, use_container_width=True, height=440, hide_index=True,
+        column_config={
+            "$/SF": st.column_config.NumberColumn(format="$%.0f"),
+            "Bldg SF": st.column_config.NumberColumn(format="%d"),
+        },
+    )
 
     csv_buffer = io.StringIO()
     display_df.head(top_n).to_csv(csv_buffer, index=False)
@@ -937,24 +958,24 @@ def main():
 
         with col_info:
             st.info(
-                "No CSV? The bundled sample (15 AZ properties) loads automatically. "
-                "Upload your own to score real leads.",
+                "No CSV? A synthetic demo set of 800 Phoenix-metro properties loads "
+                "automatically. Upload your own to score real leads.",
                 icon="ℹ️",
             )
 
     # ── Rates ─────────────────────────────────────────────────────────────────
     rates = fetch_rates()
     interest_rate = 4.25
-    rate_change = 0.0
+    rate_change = None
     if rates is not None and not rates.empty:
         interest_rate = float(rates.iloc[-1]["rate"])
         rate_change = float(interest_rate - rates.iloc[-6:]["rate"].mean()) if len(rates) >= 6 else 0.0
 
     # ── Resolve datasets ──────────────────────────────────────────────────────
-    sample_df = load_properties("sample_properties.csv", cache_bust=CACHE_VERSION)
+    sample_df = load_properties("demo_properties.csv", cache_bust=CACHE_VERSION)
     scoring_df = sample_df
     training_df = sample_df
-    training_note = "Training on bundled sample data (synthetic labels)."
+    training_note = "Training on the synthetic demo set (generate_demo_data.py)."
     labels_are_real = False
 
     if uploaded:
@@ -990,7 +1011,7 @@ def main():
     # ── Train + score ─────────────────────────────────────────────────────────
     with st.spinner("Training XGBoost model…"):
         try:
-            model, auc = train_model(training_df, interest_rate=interest_rate)
+            model, metrics = train_model(training_df, interest_rate=interest_rate)
         except Exception as exc:
             st.error(f"Model training failed: {exc}")
             st.stop()
@@ -1002,11 +1023,6 @@ def main():
 
     # ── Derived metrics ───────────────────────────────────────────────────────
     n_hot = int((scored_df["likely_seller_score"] >= controls["threshold"]).sum())
-    prec_at_10 = None
-    if LABEL_COLUMN in scored_df.columns:
-        prec_at_10 = precision_at_k(
-            scored_df[LABEL_COLUMN], scored_df["likely_seller_score"], 0.1
-        )
 
     # ── Tabs ──────────────────────────────────────────────────────────────────
     tab_dash, tab_leads, tab_map, tab_health = st.tabs(
@@ -1015,13 +1031,14 @@ def main():
 
     with tab_dash:
         render_dashboard_metrics(
-            auc, prec_at_10, len(scored_df), n_hot, interest_rate, rate_change, rates
+            metrics, len(scored_df), n_hot, interest_rate, rate_change, rates
         )
         if not labels_are_real:
             st.info(
-                "Demo mode: the sample labels are synthetic, so AUC and Precision@10% only show "
-                "the pipeline runs end to end. They are not real-world accuracy. Upload a CSV with "
-                "a `label_sold_next_year` column of actual outcomes to measure the model."
+                "Demo mode: the outcomes are synthetic, drawn from a known seller pattern plus noise "
+                "the model can't see (generate_demo_data.py). The held-out scores show the pipeline "
+                "recovers that signal; they are not real-world accuracy. Upload a CSV with a "
+                "`label_sold_next_year` column of actual outcomes to measure it on your market."
             )
         st.markdown("<br>", unsafe_allow_html=True)
         col_feat, col_hist = st.columns([1, 1])
